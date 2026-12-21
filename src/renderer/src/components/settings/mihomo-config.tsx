@@ -133,7 +133,7 @@ const MihomoConfig: React.FC = () => {
     )
   }
   return (
-    <SettingCard>
+    <SettingCard title={t('mihomo.title')}>
       <SettingItem title={t('mihomo.userAgent')} divider>
         <Input
           size="sm"
@@ -545,7 +545,8 @@ const MihomoConfig: React.FC = () => {
         />
       </SettingItem>
       <SettingItem title={t('mihomo.pauseSSID.title')}>
-        {pauseSSIDInput.join('') !== pauseSSID.join('') && (
+        {(pauseSSIDInput.length !== pauseSSID.length ||
+          pauseSSIDInput.some((ssid, index) => ssid !== pauseSSID[index])) && (
           <Button
             size="sm"
             color="primary"

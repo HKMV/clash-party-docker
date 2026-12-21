@@ -14,28 +14,23 @@ import {
 import { IoMdMore, IoMdRefresh } from 'react-icons/io'
 import dayjs from '@renderer/utils/dayjs'
 import React, { Key, useMemo, useState } from 'react'
-import { useSWRConfig } from 'swr'
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
   exportLocalConfig,
-  getLocalConfig,
   getProfileStr,
   openFile,
-  removeLocalSource,
-  saveLocalDraft,
   setProfileStr,
   updatePluginProfile
 } from '@renderer/utils/ipc'
-import { parse, stringify } from 'yaml'
 import { showError } from '@renderer/utils/error-display'
 import { toast } from '@renderer/components/base/toast'
-import { useProfileConfig } from '@renderer/hooks/use-profile-config'
 import { useTranslation } from 'react-i18next'
 import BaseConfirmModal from '../base/base-confirm-modal'
 import LocalNodes from '../local/local-nodes'
-import { isLocalProfile } from '../../../../shared/local-config'
+import { isLocalProfile, type LocalSource } from '../../../../shared/local-config'
 import EditTunnelsModal from './edit-tunnels-modal'
+import EditRulesModal from './edit-rules-modal'
 import EditInfoModal from './edit-info-modal'
 import EditFileModal from './edit-file-modal'
 import QrCodeModal from './qr-code-modal'
@@ -44,10 +39,9 @@ import ProfileCardContent from './profile-card-content'
 interface Props {
   info: IProfileItem
   isCurrent: boolean
-  isSource?: boolean
-  addProfileItem: (item: Partial<IProfileItem>) => Promise<void>
-  updateProfileItem: (item: IProfileItem) => Promise<void>
-  removeProfileItem: (id: string) => Promise<void>
+  source?: LocalSource
+  addProfileItem: (item: Partial<IProfileItem>) => Promise<boolean | void>
+  removeProfileItem: (id: string) => Promise<boolean | void>
   mutateProfileConfig: () => void
   onPress?: () => Promise<void>
 }
@@ -61,21 +55,20 @@ interface MenuItem {
 }
 const ProfileItem: React.FC<Props> = (props) => {
   const { t } = useTranslation()
-  const { mutate } = useSWRConfig()
-  const { changeCurrentProfile } = useProfileConfig()
   const {
     info,
-    isSource = false,
+    source,
     addProfileItem,
     removeProfileItem,
     mutateProfileConfig,
-    updateProfileItem,
     onPress,
     isCurrent
   } = props
+  const isSource = Boolean(source)
   const [updating, setUpdating] = useState(false)
   const [openInfoEditor, setOpenInfoEditor] = useState(false)
   const [openFileEditor, setOpenFileEditor] = useState(false)
+  const [openRulesEditor, setOpenRulesEditor] = useState(false)
   const [openTunnelsEditor, setOpenTunnelsEditor] = useState(false)
   const [openQrCode, setOpenQrCode] = useState(false)
   const [openLocalNodes, setOpenLocalNodes] = useState(false)
@@ -107,6 +100,13 @@ const ProfileItem: React.FC<Props> = (props) => {
       {
         key: 'edit-file',
         label: t('profiles.editFile.title'),
+        showDivider: false,
+        color: 'default',
+        className: ''
+      } as MenuItem,
+      {
+        key: 'edit-rules',
+        label: t('profiles.editRules.title'),
         showDivider: false,
         color: 'default',
         className: ''
@@ -171,16 +171,9 @@ const ProfileItem: React.FC<Props> = (props) => {
         }
       )
     }
-    if (isSource) {
-      list.push({
-        key: 'unlink-local-source',
-        label: t('profiles.unlinkLocalSource'),
-        showDivider: false,
-        color: 'default',
-        className: ''
-      })
-    }
-    return isSource ? list.filter((item) => item.key !== 'edit-tunnels') : list
+    return isSource
+      ? list.filter((item) => item.key !== 'edit-rules' && item.key !== 'edit-tunnels')
+      : list
   }, [info, t, isSource])
 
   const onMenuAction = async (key: Key): Promise<void> => {
@@ -191,6 +184,10 @@ const ProfileItem: React.FC<Props> = (props) => {
       }
       case 'edit-file': {
         setOpenFileEditor(true)
+        break
+      }
+      case 'edit-rules': {
+        setOpenRulesEditor(true)
         break
       }
       case 'edit-tunnels': {
@@ -215,78 +212,17 @@ const ProfileItem: React.FC<Props> = (props) => {
         break
       }
       case 'local-nodes': {
-        if (!isCurrent && !(await changeCurrentProfile(info.id))) break
         setOpenLocalNodes(true)
         break
       }
       case 'local-export': {
-        if (!isCurrent && !(await changeCurrentProfile(info.id))) break
         try {
-          const result = await exportLocalConfig()
+          const result = await exportLocalConfig(info.id)
           if (result.path) toast.success(result.path)
           else if (result.errors.length) toast.error(result.errors.join('\n'))
         } catch (error) {
           toast.error(String(error))
         }
-        break
-      }
-      case 'unlink-local-source': {
-        try {
-          const state = await getLocalConfig()
-          const source = state.draft.sources.find((candidate) => candidate.profileId === info.id)
-          if (source) await removeLocalSource(source.id)
-          // removeLocalSource 只删 sources 链接，且源提交后可能已转成模块条目
-          // （sources 为空）；这里按名称/URL 前缀把残留的 provider / 节点一并清理，
-          // 否则卡片会一直被判定为"源"而无法恢复切换
-          const next = await getLocalConfig()
-          const sourceName = source?.name ?? info.name
-          const providers = parse(next.draft.modules['proxy-providers'])
-          const providersTouched = (() => {
-            if (!providers || typeof providers !== 'object' || Array.isArray(providers)) {
-              return false
-            }
-            let removed = false
-            for (const [name, value] of Object.entries(providers)) {
-              const sameName = name === sourceName
-              const sameUrl = Boolean(info.url) && (value as { url?: unknown })?.url === info.url
-              if (sameName || sameUrl) {
-                delete providers[name]
-                removed = true
-              }
-            }
-            if (removed) {
-              next.draft.modules['proxy-providers'] = stringify(providers)
-            }
-            return removed
-          })()
-          const prefix = `[${sourceName}] `
-          const proxies = parse(next.draft.modules.proxies)
-          const proxiesTouched = (() => {
-            if (!Array.isArray(proxies)) return false
-            const filtered = proxies.filter(
-              (node) =>
-                !(
-                  node &&
-                  typeof node === 'object' &&
-                  typeof (node as { name?: unknown }).name === 'string' &&
-                  ((node as { name: string }).name === prefix ||
-                    (node as { name: string }).name.startsWith(prefix))
-                )
-            )
-            if (filtered.length === proxies.length) return false
-            next.draft.modules.proxies = stringify(filtered)
-            return true
-          })()
-          if (providersTouched || proxiesTouched) {
-            await saveLocalDraft(next.draft)
-          }
-          toast.success(t('profiles.localSourceUnlinked'))
-        } catch (error) {
-          toast.error(String(error))
-          break
-        }
-        await mutate('getLocalConfig')
-        mutateProfileConfig()
         break
       }
     }
@@ -349,6 +285,9 @@ const ProfileItem: React.FC<Props> = (props) => {
       }}
     >
       {openFileEditor && <EditFileModal id={info.id} onClose={() => setOpenFileEditor(false)} />}
+      {!isSource && openRulesEditor && (
+        <EditRulesModal id={info.id} onClose={() => setOpenRulesEditor(false)} />
+      )}
       {openLocalNodes && (
         <Modal
           size="3xl"
@@ -359,7 +298,7 @@ const ProfileItem: React.FC<Props> = (props) => {
           <ModalContent>
             <ModalHeader>{t('profiles.localNodes')}</ModalHeader>
             <ModalBody>
-              <LocalNodes />
+              <LocalNodes profileId={info.id} />
             </ModalBody>
           </ModalContent>
         </Modal>
@@ -371,11 +310,7 @@ const ProfileItem: React.FC<Props> = (props) => {
         <QrCodeModal title={info.name} url={info.url} onClose={() => setOpenQrCode(false)} />
       )}
       {openInfoEditor && (
-        <EditInfoModal
-          item={info}
-          onClose={() => setOpenInfoEditor(false)}
-          updateProfileItem={updateProfileItem}
-        />
+        <EditInfoModal item={info} source={source} onClose={() => setOpenInfoEditor(false)} />
       )}
       {showDeleteConfirm && (
         <BaseConfirmModal

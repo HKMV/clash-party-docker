@@ -16,3 +16,4 @@ tsconfig.node.tsbuildinfo
 .env
 .openbitfun/
 /.openbitfun/search/flashgrep-index/
+services/helper/target

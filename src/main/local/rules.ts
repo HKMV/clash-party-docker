@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'util'
 import type { LocalDraft, LocalObject, LocalRuleChange } from '../../shared/local-config'
 import { parseLocalRule, renameRuleSet } from '../../shared/local-rules'
 import { parse, stringify } from '../utils/yaml'
+import { cloneLocal } from './clone'
 import { isObject } from './compiler'
 
 export function readLocalRules(draft: LocalDraft): string[] {
@@ -24,8 +25,7 @@ export function changeLocalRules(
   expected: string[]
 ): LocalDraft {
   const rules = readLocalRules(draft)
-  if (!isDeepStrictEqual(rules, expected))
-    throw new Error('规则列表已变化，或草稿尚未发布，请刷新或先处理规则草稿')
+  if (!isDeepStrictEqual(rules, expected)) throw new Error('规则列表已变化，请刷新后重试')
   let next = [...rules]
   if (change.action === 'reorder') {
     const order = change.order
@@ -79,7 +79,7 @@ export function changeLocalRuleProvider(
   if (value !== null && name !== nextName && Object.hasOwn(providers, nextName))
     throw new Error('规则集名称已存在')
   if (value === null && name === undefined) throw new Error('请选择要删除的规则集')
-  const next = structuredClone(draft)
+  const next = cloneLocal(draft)
   const rules = readLocalRules(next)
   const subRules = parse(next.modules['sub-rules'])
   if (!isObject(subRules)) throw new Error('子规则配置必须是对象')
@@ -97,9 +97,9 @@ export function changeLocalRuleProvider(
   if (!isDeepStrictEqual(parse(next.modules['sub-rules']), subRules))
     next.modules['sub-rules'] = stringify(subRules)
   const entries = Object.entries(providers).flatMap(([key, provider]) =>
-    key === name ? (value === null ? [] : [[nextName, structuredClone(value)]]) : [[key, provider]]
+    key === name ? (value === null ? [] : [[nextName, cloneLocal(value)]]) : [[key, provider]]
   )
-  if (name === undefined && value !== null) entries.push([nextName, structuredClone(value)])
+  if (name === undefined && value !== null) entries.push([nextName, cloneLocal(value)])
   next.modules['rule-providers'] = stringify(Object.fromEntries(entries))
   return next
 }

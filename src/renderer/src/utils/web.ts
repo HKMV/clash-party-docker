@@ -6,6 +6,8 @@
  * 桌面端专属的能力（托盘、开机自启、窗口置顶、应用内更新等）在这里判断后隐藏，
  * 避免用户点到在容器里无意义甚至有害的操作。
  */
-export const isWebMode = Boolean(
-  (window as unknown as { __clashPartyWebShimInstalled?: boolean }).__clashPartyWebShimInstalled
-)
+export const isWebMode =
+  typeof window !== 'undefined' &&
+  Boolean(
+    (window as unknown as { __clashPartyWebShimInstalled?: boolean }).__clashPartyWebShimInstalled
+  )

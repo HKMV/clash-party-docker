@@ -50,7 +50,7 @@
 ### 这是什么
 
 本仓库是 [Clash Party](https://github.com/mihomo-party-org/clash-party) 的服务化分支，
-默认分支 `smart_core`，当前版本 **2.0.4**。桌面版能力全部保留（Electron 打包链路未改动），
+默认分支 `smart_core`，当前版本 **2.0.6**。桌面版能力全部保留（Electron 打包链路未改动），
 额外提供「同一套界面跑在浏览器 / 容器里」的服务端模式：
 
 | 能力         | 说明                                                                                                                                       |

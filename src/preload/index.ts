@@ -35,13 +35,13 @@ const validInvokeChannels = [
   // Config
   'getAppConfig',
   'patchAppConfig',
+  'importMcpAgent',
   'getControledMihomoConfig',
   'patchControledMihomoConfig',
   'setControlDns',
   'takeDnsOverrideAutoDisabledNotice',
   'resetAppConfig',
   // Profile
-  'localSwitchNeedsDnsConfirm',
   'getProfileConfig',
   'setProfileConfig',
   'getCurrentProfileItem',
@@ -86,12 +86,9 @@ const validInvokeChannels = [
   'saveLocalProxyGroup',
   'removeLocalProxyGroup',
   'reorderLocalProxyGroups',
-  'saveLocalDraft',
+  'saveLocalProvider',
   'previewLocalConfig',
-  'publishLocalConfig',
   'exportLocalConfig',
-  'refreshLocalSource',
-  'removeLocalSource',
   'getFilePath',
   'readTextFile',
   'readImageFileDataURL',
@@ -105,9 +102,7 @@ const validInvokeChannels = [
   'quitWithoutCore',
   // System
   'triggerSysProxy',
-  'checkTunPermissions',
   'grantTunPermissions',
-  'manualGrantCorePermition',
   'checkAdminPrivileges',
   'restartAsAdmin',
   'checkMihomoCorePermissions',
@@ -115,6 +110,9 @@ const validInvokeChannels = [
   'checkHighPrivilegeCore',
   'showTunPermissionDialog',
   'showErrorDialog',
+  'getTunElevationStatus',
+  'uninstallTunService',
+  'submitSudoPassword',
   'openUWPTool',
   'setupFirewall',
   'getInterfaces',
@@ -147,6 +145,9 @@ const validInvokeChannels = [
   'subStoreFrontendPort',
   'subStoreSubs',
   'subStoreCollections',
+  'shouldUseSubStoreNativeView',
+  'showSubStoreView',
+  'hideSubStoreView',
   // Theme
   'resolveThemes',
   'fetchThemes',
@@ -166,6 +167,7 @@ const validInvokeChannels = [
   'triggerMainWindow',
   'showFloatingWindow',
   'closeFloatingWindow',
+  'recreateFloatingWindow',
   'showContextMenu',
   'setTitleBarOverlay',
   'setAlwaysOnTop',
@@ -214,7 +216,8 @@ const validListenChannels = [
   'updateDownloadProgress',
   'pluginConfigUpdated',
   'openPluginFile',
-  'dnsOverrideAutoDisabled'
+  'dnsOverrideAutoDisabled',
+  'sudoPasswordPrompt'
 ] as const
 
 // 允许的 send channels 白名单

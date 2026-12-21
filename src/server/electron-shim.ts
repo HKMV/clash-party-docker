@@ -545,6 +545,31 @@ class BrowserWindowShim extends EventEmitter {
 }
 
 export const BrowserWindow = BrowserWindowShim
+// Electron 22（Win7 版）没有 BaseWindow，lifecycle.ts 会按 `typeof BaseWindow === 'function'`
+// 并在 Windows 上才用；服务端模式跑在 Linux 上，直接复用 BrowserWindow 占位即可。
+export const BaseWindow = BrowserWindowShim
+
+/**
+ * 桌面端在 Windows 管理员模式下用原生 WebContentsView 嵌入 Sub-Store 页面。
+ * 服务端模式跑在浏览器里（shouldUseSubStoreNativeView() 非 Windows 恒为 false），
+ * 不会走到这里，只提供一个最小占位类让打包能解析到这个导出。
+ */
+export class WebContentsView extends EventEmitter {
+  webContents = Object.assign(new EventEmitter(), {
+    isDestroyed: (): boolean => false,
+    close: (): void => {},
+    loadURL: async (_url: string): Promise<void> => {},
+    setWindowOpenHandler: (_handler: unknown): void => {}
+  })
+
+  constructor(_options?: unknown) {
+    super()
+    this.setMaxListeners(0)
+  }
+
+  setBounds(_bounds: unknown): void {}
+  setVisible(_visible: boolean): void {}
+}
 
 /* ----------------------------------------------------------- 桌面专属能力 */
 
@@ -820,6 +845,8 @@ const electronModule = {
   app,
   ipcMain,
   BrowserWindow,
+  BaseWindow,
+  WebContentsView,
   dialog,
   shell,
   clipboard,

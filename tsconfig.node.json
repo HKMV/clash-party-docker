@@ -9,7 +9,7 @@
     "src/server/**/*",
     "src/shared/**/*"
   ],
-  "exclude": ["**/*.test.ts", "node_modules"],
+  "exclude": ["**/*.test.ts", "**/*.test.tsx", "**/__fixtures__/**", "node_modules"],
   "compilerOptions": {
     "composite": true,
     "types": ["electron-vite/node"],

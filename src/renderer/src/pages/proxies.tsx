@@ -70,6 +70,7 @@ import DeleteResourceButton from '@renderer/components/local/delete-resource-but
 import SortableGroup from '@renderer/components/proxies/sortable-group'
 import { toast } from '@renderer/components/base/toast'
 import type { LocalObject } from '../../../shared/local-config'
+import { DEFAULT_DELAY_TEST_CONCURRENCY } from '../../../shared/appConfig'
 
 const GROUP_EXPAND_STATE_KEY = 'proxy_group_expand_state'
 const EMPTY_GROUPS: IMihomoMixedGroup[] = []
@@ -180,7 +181,8 @@ const Proxies: React.FC = () => {
   const { mode = 'rule' } = controledMihomoConfig || {}
   const { groups: groupData, mutate, showHidden, setShowHidden } = useGroups()
   const { appConfig, patchAppConfig } = useAppConfig()
-  const { isLocalActive: localMode } = useActiveProfile()
+  const { currentProfileItem, isLocalActive: localMode } = useActiveProfile()
+  const currentProfileId = currentProfileItem?.id
   const [editMode, setEditMode] = useState(false)
   const editing = localMode && editMode
   const [editingGroup, setEditingGroup] = useState<string>()
@@ -193,11 +195,17 @@ const Proxies: React.FC = () => {
     data: localState,
     error: localError,
     mutate: mutateLocal
-  } = useSWR(editing ? 'getLocalConfig' : null, getLocalConfig)
+  } = useSWR(editing ? 'getLocalConfig' : null, () => getLocalConfig())
+  useEffect(() => {
+    if (!editing) return
+    return window.electron.ipcRenderer.on('localConfigUpdated', () => {
+      void mutateLocal()
+    })
+  }, [editing, mutateLocal])
   const { configuredGroups, groupConfigError } = useMemo(() => {
     if (!localState) return { configuredGroups: [] }
     try {
-      const parsed: unknown = parse(localState.draft.modules['proxy-groups'])
+      const parsed: unknown = parse(localState.modules['proxy-groups'])
       if (
         !Array.isArray(parsed) ||
         parsed.some((group) => !group || typeof group.name !== 'string')
@@ -267,12 +275,11 @@ const Proxies: React.FC = () => {
     }
   }
   useEffect(() => {
-    if (!localMode) {
-      setEditMode(false)
-      setEditingGroup(undefined)
-      setCreatingGroup(false)
-    }
-  }, [localMode])
+    setEditMode(false)
+    setEditingGroup(undefined)
+    setCreatingGroup(false)
+    setGroupOrder(undefined)
+  }, [localMode, currentProfileId])
 
   const {
     proxyDisplayMode = 'simple',
@@ -280,7 +287,7 @@ const Proxies: React.FC = () => {
     autoCloseConnection = true,
     autoCloseConnectionOnlyGroup = false,
     proxyCols = 'auto',
-    delayTestConcurrency = 50
+    delayTestConcurrency = DEFAULT_DELAY_TEST_CONCURRENCY
   } = appConfig || {}
 
   const [cols, setCols] = useState(1)
@@ -526,7 +533,7 @@ const Proxies: React.FC = () => {
           runningList.splice(runningList.indexOf(running), 1)
         })
         runningList.push(running)
-        if (runningList.length >= (delayTestConcurrency || 50)) {
+        if (runningList.length >= (delayTestConcurrency || DEFAULT_DELAY_TEST_CONCURRENCY)) {
           await Promise.race(runningList)
         }
       }
@@ -1075,7 +1082,10 @@ const Proxies: React.FC = () => {
             groupCounts={groupCounts}
             defaultItemHeight={80}
             increaseViewportBy={{ top: 150, bottom: 150 }}
-            overscan={200}
+            // overscan 写成数字时只向滚动方向多渲染，渲染范围取决于方向。一次跨度较大的滚动越过
+            // 一批折叠的代理组后，两个方向算出的范围会来回切换、同步递归，直到
+            // "Maximum call stack size exceeded"。两个方向取相同的值，范围就与方向无关。
+            overscan={{ main: 200, reverse: 200 }}
             computeItemKey={(index, groupIndex) => `${groupIndex}-${index}`}
             groupContent={renderGroupContent}
             itemContent={renderItemContent}

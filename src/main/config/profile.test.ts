@@ -1,16 +1,21 @@
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { globalAgent } from 'https'
 import { tmpdir } from 'os'
+import { createSecureContext } from 'tls'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { addProfileUpdater } from '../core/profileUpdater'
 import { getOverrideConfig, updateOverrideConfig } from './override'
 import {
   addProfileItem,
+  changeCurrentProfile,
   createProfile,
   getProfileImportInfo,
   getProfileConfig,
   getProfileItem,
+  parseProfileContent,
   removeProfileItem,
+  saveProfileStr,
   updateProfileConfig,
   updateProfileItem,
   upsertPluginProfile,
@@ -90,7 +95,6 @@ vi.mock('../utils/dirs', () => ({
     return join(testDir, 'profile.yaml')
   },
   profilePath: (id: string) => join(testDir, 'profiles', `${id}.yaml`),
-  localConfigPath: () => join(testDir, 'local-config.yaml'),
   overrideConfigPath: () => join(testDir, 'override.yaml'),
   overridePath: (id: string, ext: string) => join(testDir, 'overrides', `${id}.${ext}`)
 }))
@@ -227,6 +231,40 @@ describe('remote profile candidate validation', () => {
     ).resolves.toMatchObject({ id: 'remote' })
   })
 
+  const htmlPage = [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<title>Just a moment...</title>',
+    '</head>',
+    '<body>Checking your browser: please wait</body>',
+    '</html>',
+    ''
+  ].join('\n')
+
+  it('reports an HTML page from the subscription server as such (#855)', async () => {
+    mocks.axiosGet.mockResolvedValue({
+      status: 200,
+      data: htmlPage,
+      headers: { 'content-type': 'text/html' }
+    })
+
+    await expect(
+      createProfile({ id: 'remote', type: 'remote', name: 'Remote', url: 'https://example.test' })
+    ).rejects.toThrow('returned a web page instead of a profile')
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(oldProfile)
+  })
+
+  it.each([htmlPage, htmlPage.toUpperCase(), '<HTML><body>error</body></HTML>'])(
+    'recognizes a saved HTML page whatever its case (#855)',
+    async (content) => {
+      await expect(parseProfileContent('remote', content)).rejects.toThrow(
+        'contains HTML instead of YAML'
+      )
+    }
+  )
+
   it('keeps the last-known-good profile when semantic validation fails', async () => {
     mocks.checkProfileConfig.mockRejectedValueOnce(new Error("proxy 'missing-group' not found"))
 
@@ -242,6 +280,38 @@ describe('remote profile candidate validation', () => {
     expect(mocks.hotReload).not.toHaveBeenCalled()
   })
 
+  it('uses current provider headers for import and refresh (#2374)', async () => {
+    const url = 'https://example.test/private'
+    const header = { Accept: ['application/vnd.github.raw+json'] }
+    const providerOptions: { header?: typeof header } = { header }
+    const getLocalConfig = vi.fn(async () => ({
+      sources: [{ profileId: 'remote', providerOptions }]
+    }))
+    vi.doMock('../local/service', () => ({ configureLocalSource: vi.fn(), getLocalConfig }))
+    try {
+      const item = { ...(await requireProfileItem('remote')), url, authToken: 'Bearer test' }
+      const expected = expect.objectContaining({
+        headers: expect.objectContaining({ ...header, Authorization: 'Bearer test' })
+      })
+      await addProfileItem(item, { mode: 'group', providerOptions })
+      expect(mocks.axiosGet).toHaveBeenCalledWith(url, expected)
+      await updateProfileItem({
+        ...item,
+        nodeSource: { localProfileId: 'local', name: 'Private', prefix: '', mode: 'http' }
+      })
+      mocks.axiosGet.mockClear()
+      await addProfileItem(await requireProfileItem('remote'))
+      expect(getLocalConfig).toHaveBeenCalledWith('local')
+      expect(mocks.axiosGet).toHaveBeenCalledWith(url, expected)
+
+      delete providerOptions.header
+      await addProfileItem(await requireProfileItem('remote'))
+      expect(mocks.axiosGet.mock.calls.at(-1)?.[1].headers).not.toHaveProperty('Accept')
+    } finally {
+      vi.doUnmock('../local/service')
+    }
+  })
+
   it('replaces the profile only after semantic validation succeeds', async () => {
     await createProfile({
       id: 'remote',
@@ -253,6 +323,122 @@ describe('remote profile candidate validation', () => {
     expect(mocks.checkProfileConfig).toHaveBeenCalledOnce()
     expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(newProfile)
     expect(mocks.hotReload).toHaveBeenCalledOnce()
+  })
+})
+
+describe('profile content edited in the UI (#2299)', () => {
+  it('keeps the old file and skips the reload when the core rejects the edited content', async () => {
+    mocks.checkProfileConfig.mockRejectedValueOnce(
+      new Error('proxy 0: decode reality public-key failed')
+    )
+
+    await expect(saveProfileStr('remote', newProfile)).rejects.toThrow(
+      'decode reality public-key failed'
+    )
+
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(oldProfile)
+    expect(mocks.generateProfile).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ profileId: 'remote', updateRuntimeConfig: false })
+    )
+    expect(mocks.hotReload).not.toHaveBeenCalled()
+    expect(mocks.restartCore).not.toHaveBeenCalled()
+  })
+
+  it('writes and hot-reloads the current profile once the core accepts it', async () => {
+    await saveProfileStr('remote', newProfile)
+
+    expect(mocks.checkProfileConfig).toHaveBeenCalledOnce()
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(newProfile)
+    expect(mocks.hotReload).toHaveBeenCalledOnce()
+  })
+
+  it('rejects an unknown profile id without writing anything', async () => {
+    await expect(saveProfileStr('missing', newProfile)).rejects.toThrow('missing')
+    expect(existsSync(join(testDir, 'profiles', 'missing.yaml'))).toBe(false)
+  })
+})
+
+describe('full profile import', () => {
+  it.each(['remote', 'local'] as const)(
+    'keeps a complete %s profile selectable with its overrides',
+    async (type) => {
+      const content = `${newProfile}
+proxy-groups:
+  - name: Imported
+    type: select
+    proxies: [new]
+rules: ["MATCH,Imported"]
+`
+      if (type === 'remote') {
+        mocks.axiosGet.mockResolvedValueOnce({
+          status: 200,
+          data: content,
+          headers: { 'content-type': 'text/yaml' }
+        })
+      }
+      await updateOverrideConfig((config) => {
+        config.items.push({ ...globalOverride('custom'), global: false })
+        return config
+      })
+      const imported = await addProfileItem({
+        type,
+        name: 'Complete profile',
+        url: type === 'remote' ? 'https://example.test/full-profile' : undefined,
+        file: type === 'local' ? content : undefined,
+        override: ['custom']
+      })
+
+      expect(readFileSync(join(testDir, 'profiles', `${imported.id}.yaml`), 'utf8')).toBe(content)
+      expect(await getProfileItem(imported.id)).toMatchObject({ type, override: ['custom'] })
+      expect(addProfileUpdater).toHaveBeenCalledWith(imported)
+      expect((await getProfileConfig()).current).toBe('remote')
+      await changeCurrentProfile(imported.id)
+      expect((await getProfileConfig(true)).current).toBe(imported.id)
+      expect(mocks.restartCore).toHaveBeenCalledOnce()
+      expect(existsSync(join(testDir, 'profiles', 'local.yaml'))).toBe(false)
+    }
+  )
+
+  it('does not hijack an unbound legacy subscription whose URL also appears in a local profile', async () => {
+    const localYaml = [
+      'proxies: []',
+      'proxy-providers:',
+      '  Shared:',
+      '    type: http',
+      '    url: https://example.test/shared',
+      'proxy-groups:',
+      '  - name: PROXY',
+      '    type: select',
+      '    use: [Shared]',
+      'rules:',
+      '  - MATCH,PROXY',
+      ''
+    ].join('\n')
+    writeFileSync(
+      join(testDir, 'profile.yaml'),
+      [
+        'current: local',
+        'items:',
+        '  - id: local',
+        '    type: local',
+        '    name: Local',
+        '  - id: remote',
+        '    type: remote',
+        '    name: Remote',
+        '    url: https://example.test/shared',
+        ''
+      ].join('\n')
+    )
+    writeFileSync(join(testDir, 'profiles', 'local.yaml'), localYaml)
+    await getProfileConfig(true)
+
+    const refreshed = await addProfileItem(await requireProfileItem('remote'))
+
+    expect(refreshed.nodeSource).toBeUndefined()
+    expect((await requireProfileItem('remote')).nodeSource).toBeUndefined()
+    expect(readFileSync(join(testDir, 'profiles', 'local.yaml'), 'utf8')).toBe(localYaml)
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(newProfile)
   })
 })
 
@@ -307,6 +493,32 @@ describe('custom profile homepage', () => {
   )
 })
 
+describe('subscription TLS', () => {
+  it.each([false, true])(
+    'offers hybrid and classic groups for metadata and downloads (proxy: %s)',
+    async (useProxy) => {
+      const item = { url: 'https://example.test/sub', useProxy, substore: false }
+      await getProfileImportInfo(item)
+      await createProfile({ ...item, id: 'remote', type: 'remote' })
+
+      const agent = mocks.axiosHead.mock.calls[0][1].httpsAgent
+      expect(mocks.axiosGet).toHaveBeenCalledTimes(2)
+      for (const [, options] of mocks.axiosGet.mock.calls) {
+        expect(options.httpsAgent).toBe(agent)
+      }
+
+      // Some Node versions used for development don't support the hybrid group yet.
+      if (!agent) {
+        expect(() => createSecureContext({ ecdhCurve: 'X25519MLKEM768' })).toThrow()
+        return
+      }
+      expect(agent).not.toBe(globalAgent)
+      expect(agent.options.ecdhCurve).toBe('X25519MLKEM768:X25519:P-256:P-384')
+      expect(agent.options.rejectUnauthorized).not.toBe(false)
+    }
+  )
+})
+
 describe('remote profile import metadata', () => {
   it('reads metadata from HEAD before importing', async () => {
     mocks.axiosHead.mockResolvedValueOnce({
@@ -355,6 +567,45 @@ describe('remote profile import metadata', () => {
       name: 'my-profile',
       home: 'https://example.test/home'
     })
+  })
+})
+
+describe('substore URL resolution (#2339)', () => {
+  const relative = '/download/collection/all2'
+
+  it('resolves a relative Sub-Store path against the Sub-Store port', async () => {
+    const expected = 'http://127.0.0.1:8299/download/collection/all2?target=ClashMeta&noCache=true'
+
+    await getProfileImportInfo({
+      url: relative,
+      useProxy: false,
+      substore: true,
+      allowFixedInterval: false
+    })
+    expect(mocks.axiosHead).toHaveBeenCalledWith(expected, expect.anything())
+
+    await addProfileItem({ type: 'remote', name: 'Sub-Store', substore: true, url: relative })
+    expect(mocks.axiosGet).toHaveBeenCalledWith(expected, expect.anything())
+  })
+
+  it('accepts a full Sub-Store URL instead of throwing Invalid URL', async () => {
+    const full = 'http://127.0.0.1:38324/download/collection/all2?target=ClashMeta'
+    const expected = 'http://127.0.0.1:38324/download/collection/all2?target=ClashMeta&noCache=true'
+
+    await expect(
+      getProfileImportInfo({
+        url: full,
+        useProxy: false,
+        substore: true,
+        allowFixedInterval: false
+      })
+    ).resolves.toMatchObject({ name: 'all2' })
+    expect(mocks.axiosHead).toHaveBeenCalledWith(expected, expect.anything())
+
+    await expect(
+      addProfileItem({ type: 'remote', name: 'Sub-Store', substore: true, url: full })
+    ).resolves.toMatchObject({ substore: true, url: full })
+    expect(mocks.axiosGet).toHaveBeenCalledWith(expected, expect.anything())
   })
 })
 

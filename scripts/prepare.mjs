@@ -4,6 +4,7 @@ import path from 'path'
 import zlib from 'zlib'
 import { extract } from 'tar'
 import { execSync } from 'child_process'
+import { assertElfMachine, buildLinuxHelper } from './build-helper.mjs'
 
 const cwd = process.cwd()
 const TEMP_DIR = path.join(cwd, 'node_modules/.temp')
@@ -259,10 +260,10 @@ async function resolveSidecar(binInfo) {
     }
   } catch (err) {
     // 需要删除文件
-    fs.rmSync(sidecarPath)
+    fs.rmSync(sidecarPath, { force: true })
     throw err
   } finally {
-    fs.rmSync(tempDir, { recursive: true })
+    fs.rmSync(tempDir, { recursive: true, force: true })
   }
 }
 
@@ -341,33 +342,6 @@ const resolveEnableLoopback = () =>
 const SYSPROXY_RS_URL_PREFIX =
   'https://github.com/mihomo-party-org/sysproxy-rs-opti/releases/latest/download'
 
-// ELF e_machine 编号，用于校验下载的 .node 确为目标架构
-const ELF_MACHINE = {
-  x64: 62, // EM_X86_64
-  ia32: 3, // EM_386
-  arm64: 183 // EM_AARCH64
-}
-
-function assertElfMachine(filePath, targetArch) {
-  const fd = fs.openSync(filePath, 'r')
-  const header = Buffer.alloc(20)
-  try {
-    fs.readSync(fd, header, 0, 20, 0)
-  } finally {
-    fs.closeSync(fd)
-  }
-  if (header.toString('ascii', 0, 4) !== '\x7fELF') {
-    throw new Error(`not a valid ELF file: ${filePath}`)
-  }
-  const machine = header.readUInt16LE(18)
-  const expected = ELF_MACHINE[targetArch]
-  if (expected !== undefined && machine !== expected) {
-    throw new Error(
-      `architecture mismatch for "${filePath}": expected ${targetArch} (ELF machine ${expected}), got ${machine}`
-    )
-  }
-}
-
 function getSysproxyNodeName() {
   // 检测是否为 musl 系统（与 src/native/sysproxy/index.js 保持一致）
   const isMusl = (() => {
@@ -438,22 +412,22 @@ const resolveSysproxy = async () => {
 const resolveMonitor = async () => {
   const tempDir = path.join(TEMP_DIR, 'TrafficMonitor')
   const tempZip = path.join(tempDir, `${arch}.zip`)
-  if (!fs.existsSync(tempDir)) {
-    fs.mkdirSync(tempDir, { recursive: true })
-  }
-  await downloadFile(
-    `https://github.com/mihomo-party-org/mihomo-party-run/releases/download/monitor/${arch}.zip`,
-    tempZip
-  )
-  const zip = new AdmZip(tempZip)
-  const resDir = path.join(cwd, 'extra', 'files')
-  const targetPath = path.join(resDir, 'TrafficMonitor')
-  if (fs.existsSync(targetPath)) {
-    fs.rmSync(targetPath, { recursive: true })
-  }
-  zip.extractAllTo(targetPath, true)
+  fs.mkdirSync(tempDir, { recursive: true })
+  try {
+    await downloadFile(
+      `https://github.com/mihomo-party-org/mihomo-party-run/releases/download/monitor/${arch}.zip`,
+      tempZip
+    )
+    const zip = new AdmZip(tempZip)
+    const resDir = path.join(cwd, 'extra', 'files')
+    const targetPath = path.join(resDir, 'TrafficMonitor')
+    fs.rmSync(targetPath, { recursive: true, force: true })
+    zip.extractAllTo(targetPath, true)
 
-  console.log(`[INFO]: TrafficMonitor finished`)
+    console.log(`[INFO]: TrafficMonitor finished`)
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
 }
 
 const resolve7zip = () =>
@@ -475,23 +449,25 @@ const resolveHelper = () =>
 const resolveSubstoreFrontend = async () => {
   const tempDir = path.join(TEMP_DIR, 'substore-frontend')
   const tempZip = path.join(tempDir, 'dist.zip')
-  if (!fs.existsSync(tempDir)) {
-    fs.mkdirSync(tempDir, { recursive: true })
-  }
-  await downloadFile(
-    'https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip',
-    tempZip
-  )
-  const zip = new AdmZip(tempZip)
-  const resDir = path.join(cwd, 'extra', 'files')
-  const targetPath = path.join(resDir, 'sub-store-frontend')
-  if (fs.existsSync(targetPath)) {
-    fs.rmSync(targetPath, { recursive: true })
-  }
-  zip.extractAllTo(resDir, true)
-  fs.renameSync(path.join(resDir, 'dist'), targetPath)
+  fs.mkdirSync(tempDir, { recursive: true })
+  try {
+    await downloadFile(
+      'https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip',
+      tempZip
+    )
+    const zip = new AdmZip(tempZip)
+    const resDir = path.join(cwd, 'extra', 'files')
+    const extractedDistPath = path.join(resDir, 'dist')
+    const targetPath = path.join(resDir, 'sub-store-frontend')
+    fs.rmSync(extractedDistPath, { recursive: true, force: true })
+    fs.rmSync(targetPath, { recursive: true, force: true })
+    zip.extractAllTo(resDir, true)
+    fs.renameSync(extractedDistPath, targetPath)
 
-  console.log(`[INFO]: sub-store-frontend finished`)
+    console.log(`[INFO]: sub-store-frontend finished`)
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
 }
 const resolveFont = async () => {
   const targetPath = path.join(cwd, 'src', 'renderer', 'src', 'assets', 'NotoColorEmoji.ttf')
@@ -572,6 +548,12 @@ const tasks = [
     func: resolveHelper,
     retry: 5,
     darwinOnly: true
+  },
+  {
+    name: 'linux-helper',
+    func: async () => buildLinuxHelper({ cwd, targetArch: arch }),
+    retry: 1,
+    linuxOnly: true
   }
 ]
 

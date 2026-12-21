@@ -27,15 +27,46 @@ import { decryptAgeContent } from '../utils/age'
 import { DEFAULT_CONTROL_DNS, DEFAULT_CONTROL_SNIFF } from '../../shared/appConfig'
 import { atomicWriteFile } from '../utils/safeFile'
 import { resolveServerAllowLan } from '../utils/allowLan'
-import { compileLocalRuntime } from '../local/service'
-import { isLocalProfile } from '../../shared/local-config'
+import { normalizeCoreLogLevel } from './coreLog'
 import { evaluateDnsOverrideGuard, type DnsOverrideGuardResult } from './dnsOverrideGuard'
 
 const factoryLogger = createLogger('Factory')
 const SMART_OVERRIDE_ID = 'smart-core-override'
 
+const BACKGROUND_REGENERATION_DEBOUNCE_MS = 150
+
 let runtimeConfigStr: string = ''
 let runtimeConfig: IMihomoConfig = {} as IMihomoConfig
+let generationTail: Promise<void> = Promise.resolve()
+let backgroundGenerationTimer: NodeJS.Timeout | null = null
+let backgroundGenerationTicket = 0
+
+function enqueueProfileGeneration<T>(task: () => Promise<T>): Promise<T> {
+  const run = generationTail.then(task, task)
+  generationTail = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
+function clearBackgroundGenerationTimer(): void {
+  if (backgroundGenerationTimer) {
+    clearTimeout(backgroundGenerationTimer)
+    backgroundGenerationTimer = null
+  }
+}
+
+function enqueueBackgroundGeneration(ticket: number): void {
+  void enqueueProfileGeneration(async () => {
+    if (ticket !== backgroundGenerationTicket) return
+    try {
+      await generateProfileUnlocked()
+    } catch (error) {
+      factoryLogger.warn('Background profile regeneration failed', error)
+    }
+  })
+}
 
 interface GenerateProfileOptions {
   profileId?: string
@@ -47,12 +78,17 @@ interface GenerateProfileOptions {
   globalOverrideIds?: string[]
   outputPath?: string
   updateRuntimeConfig?: boolean
+  // 仅在非分离的 'log' 启动模式下临时将写入磁盘的配置抬升到 info，以便捕获启动日志；
+  // 热重载、配置 patch、分离启动等路径均保持用户的实际 log-level。
+  ensureStartupLogLevel?: boolean
 }
 
 export interface GenerateProfileResult {
   profileId: string | undefined
   // 随本次配置成功应用后同步。
   dnsGuard: DnsOverrideGuardResult
+  effectiveLogLevel: LogLevel
+  startupLogLevelOverridden: boolean
 }
 
 export async function globalOverrideIdsNow(): Promise<string[]> {
@@ -134,7 +170,33 @@ function ensureSmartProxyServerTunExclude(profile: IMihomoConfig, enabled: boole
   return added
 }
 
-export async function generateProfile(
+/**
+ * 合并 TUN 排除网段。受控配置里的 route-exclude-address 是界面上的「排除自定义网段」，默认是空数组，
+ * 与订阅合并时会把订阅和覆写（如 `+route-exclude-address`）得到的列表整个替换掉。
+ * 排除网段是叠加性质的，所以把两边合并去重，界面上的条目排在后面。
+ */
+function mergeTunRouteExcludeAddress(
+  profileList: unknown,
+  controledList: unknown
+): string[] | undefined {
+  if (!Array.isArray(profileList) && !Array.isArray(controledList)) return undefined
+
+  const merged: string[] = []
+  const existing = new Set<string>()
+  for (const list of [profileList, controledList]) {
+    if (!Array.isArray(list)) continue
+    for (const address of list) {
+      if (typeof address !== 'string') continue
+      const key = address.trim().toLowerCase()
+      if (!key || existing.has(key)) continue
+      existing.add(key)
+      merged.push(address)
+    }
+  }
+  return merged
+}
+
+async function generateProfileUnlocked(
   pendingControledMihomoConfig?: Partial<IMihomoConfig>,
   options: GenerateProfileOptions = {}
 ): Promise<GenerateProfileResult> {
@@ -143,42 +205,30 @@ export async function generateProfile(
   const { current } = profileConfig
   const profileId = options.profileId ?? current
   // 第二阶段：仅依赖 profileId 的读取并行执行。
-  const [currentProfileItem, overrideIds, fetchedControledMihomoConfig] = await Promise.all([
-    getProfileItem(profileId),
-    getOrderedOverrideIds(profileId, options.profileOverrideIds, options.globalOverrideIds),
-    getControledMihomoConfig()
-  ])
-  const local = isLocalProfile(currentProfileItem)
-  let baseProfile: IMihomoConfig
-  if (local) {
-    const result = await compileLocalRuntime()
-    if (result.errors.length > 0) {
-      throw new Error(`配置无效：\n${result.errors.join('\n')}`)
-    }
-    baseProfile = parse(result.yaml) as IMihomoConfig
-  } else {
-    baseProfile = options.baseProfile ?? (await getProfile(profileId))
-  }
+  const [currentProfileItem, baseProfile, overrideIds, fetchedControledMihomoConfig] =
+    await Promise.all([
+      getProfileItem(profileId),
+      options.baseProfile ?? getProfile(profileId),
+      getOrderedOverrideIds(profileId, options.profileOverrideIds, options.globalOverrideIds),
+      getControledMihomoConfig()
+    ])
   const ageSecretKey = options.ageSecretKey ?? currentProfileItem?.ageSecretKey ?? ''
   let controledMihomoConfig = pendingControledMihomoConfig ?? fetchedControledMihomoConfig
   const {
-    diffWorkDir: diffWorkDirSetting = false,
+    diffWorkDir = false,
     controlDns: controlDnsSetting = DEFAULT_CONTROL_DNS,
     disableDnsOverrideGuard = false,
     controlSniff = DEFAULT_CONTROL_SNIFF,
     useNameserverPolicy
   } = appConfig
-  const diffWorkDir = local ? false : diffWorkDirSetting
-  // DNS 保护先于覆写和脚本处理，开关在内核应用成功后同步。本地配置的 DNS 由其模块自持，不参与保护。
-  const dnsGuard = local
-    ? { controlDns: false, autoDisabled: false, fingerprint: null, request: null }
-    : evaluateDnsOverrideGuard(
-        profileId ?? 'default',
-        baseProfile,
-        controlDnsSetting,
-        options.updateRuntimeConfig !== false,
-        !disableDnsOverrideGuard
-      )
+  // DNS 保护先于覆写和脚本处理，开关在内核应用成功后同步。
+  const dnsGuard = evaluateDnsOverrideGuard(
+    profileId ?? 'default',
+    baseProfile,
+    controlDnsSetting,
+    options.updateRuntimeConfig !== false,
+    !disableDnsOverrideGuard
+  )
   const { controlDns } = dnsGuard
   const profileWithNormalOverride = await applyOverrides(
     baseProfile,
@@ -202,10 +252,22 @@ export async function generateProfile(
     delete controledMihomoConfig.sniffer
   }
   if (!useNameserverPolicy) {
-    delete controledMihomoConfig?.dns?.['nameserver-policy']
+    if (controledMihomoConfig.dns) {
+      controledMihomoConfig.dns = { ...controledMihomoConfig.dns }
+      delete controledMihomoConfig.dns['nameserver-policy']
+    }
   }
 
+  // 下面的合并会用受控配置的列表替换订阅和覆写得到的排除网段，先记下来
+  const profileRouteExcludeAddress = currentProfile.tun?.['route-exclude-address']
   const profile = deepMerge(currentProfile, controledMihomoConfig)
+  if (profile.tun) {
+    const routeExcludeAddress = mergeTunRouteExcludeAddress(
+      profileRouteExcludeAddress,
+      profile.tun['route-exclude-address']
+    )
+    if (routeExcludeAddress) profile.tun['route-exclude-address'] = routeExcludeAddress
+  }
   // 服务端模式（容器 / serve.mjs）：代理端口默认对局域网开放，这是容器部署的核心
   // 用法。这里只改本次生成的运行配置，不走内核 patch（init 阶段 patch 会触发内核
   // 重启并卡住启动）。桌面模式返回 undefined，完全尊重 UI 设置。
@@ -241,13 +303,15 @@ export async function generateProfile(
     delete partialProfile['external-ui']
     delete partialProfile['external-ui-url']
   }
+  const effectiveLogLevel = normalizeCoreLogLevel(profile['log-level'])
+  profile['log-level'] = effectiveLogLevel
   const nextRuntimeConfigStr = stringify(profile)
-  const coreProfile = { ...profile }
-  // 日志解析启动检测需要基础日志；预览和 Gist 保留用户的实际配置。
-  if (['info', 'debug'].includes(coreProfile['log-level']) === false) {
-    coreProfile['log-level'] = 'info'
-  }
-  const coreConfigStr = stringify(coreProfile)
+  const startupLogLevelOverridden =
+    options.ensureStartupLogLevel === true && !['info', 'debug'].includes(effectiveLogLevel)
+  // 日志解析启动检测需要基础日志；热重载、预览和 Gist 保留用户的实际配置。
+  const coreConfigStr = startupLogLevelOverridden
+    ? stringify({ ...profile, 'log-level': 'info' })
+    : nextRuntimeConfigStr
   if (diffWorkDir && options.outputPath === undefined) {
     await prepareProfileWorkDir(profileId)
   }
@@ -260,7 +324,31 @@ export async function generateProfile(
     runtimeConfig = profile
     runtimeConfigStr = nextRuntimeConfigStr
   }
-  return { profileId, dnsGuard }
+  return { profileId, dnsGuard, effectiveLogLevel, startupLogLevelOverridden }
+}
+
+export function generateProfile(
+  pendingControledMihomoConfig?: Partial<IMihomoConfig>,
+  options: GenerateProfileOptions = {}
+): Promise<GenerateProfileResult> {
+  if (options.outputPath === undefined && options.updateRuntimeConfig !== false) {
+    backgroundGenerationTicket++
+    clearBackgroundGenerationTimer()
+    return enqueueProfileGeneration(() =>
+      generateProfileUnlocked(pendingControledMihomoConfig, options)
+    )
+  }
+  return generateProfileUnlocked(pendingControledMihomoConfig, options)
+}
+
+export function scheduleProfileRegeneration(): void {
+  const ticket = ++backgroundGenerationTicket
+  clearBackgroundGenerationTimer()
+  backgroundGenerationTimer = setTimeout(() => {
+    backgroundGenerationTimer = null
+    enqueueBackgroundGeneration(ticket)
+  }, BACKGROUND_REGENERATION_DEBOUNCE_MS)
+  backgroundGenerationTimer.unref?.()
 }
 
 async function applyRuleOverride(
@@ -429,7 +517,8 @@ function runOverrideScript(
       })
     }
     vm.createContext(ctx)
-    const code = `${script} main(${JSON.stringify(profile)})`
+    // 脚本末尾没有换行或最后一行是 // 注释时，同一行的 main(...) 会失效，所以先换行再加分号
+    const code = `${script}\n;main(${JSON.stringify(profile)})`
     log('info', '开始执行脚本', 'w')
     const newProfile = vm.runInContext(code, ctx)
     if (typeof newProfile !== 'object') {
@@ -444,6 +533,12 @@ function runOverrideScript(
 }
 
 export async function getRuntimeConfigStr(): Promise<string> {
+  if (backgroundGenerationTimer) {
+    const ticket = backgroundGenerationTicket
+    clearBackgroundGenerationTimer()
+    enqueueBackgroundGeneration(ticket)
+  }
+  await generationTail
   return runtimeConfigStr
 }
 
