@@ -24,7 +24,10 @@ COPY . .
 # buildx 多架构构建时自动注入 TARGETARCH（amd64 / arm64），无需在 workflow 里传参
 ARG TARGETARCH=amd64
 # 下载目标架构的 mihomo 内核、规则库、Sub-Store 与字体资源到 extra/
-RUN node scripts/prepare.mjs "$( [ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64 )"
+# 容器里没有 Rust 工具链，也用不到 Linux TUN 提权用的 clash-party-helper（依赖 systemd
+# 服务与 polkit，Docker 部署不适用）：清空 CI 让 buildLinuxHelper 走「缺少 cargo 时跳过」
+# 的分支，否则 CI=1 会按严格模式直接让构建失败。
+RUN CI= node scripts/prepare.mjs "$( [ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64 )"
 # 三个内核都是静态链接的 Go 二进制，剥掉符号表与 DWARF 后体积明显下降，运行不受影响。
 # arm64 的内核要用 aarch64 交叉 binutils 处理，amd64 用自带的 strip；失败不阻断构建，只记日志。
 RUN apt-get update \
