@@ -1,12 +1,7 @@
 name: Build
+# 本分支是服务化（Docker）分支：v* 标签只用来发布 GHCR 镜像（见 docker.yml），
+# 不产出桌面安装包，也不建 GitHub Release。上游的标签触发在这里去掉，只保留手动触发。
 on:
-  push:
-    tags:
-      - v*
-    paths-ignore:
-      - 'README.md'
-      - '.github/ISSUE_TEMPLATE/**'
-      - '.github/workflows/issues.yml'
   workflow_dispatch:
 
 permissions: write-all
